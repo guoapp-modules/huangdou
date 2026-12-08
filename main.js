@@ -256,6 +256,10 @@ function decodeResponse(blob, key) {
 // deviceId 重登即可，所以真正需要长期保存的是 deviceId，令牌可以随时刷新。
 
 const accountStateKey = "account";
+// 登录接口有频率限制（101001 请求过于频繁），自动重登必须带冷却，
+// 否则令牌真失效时每次点播都会打一次登录，很快把账号打进限流。
+const reloginCooldownMs = 60000;
+let lastLoginError = "";
 
 function accountState() {
   try {
@@ -375,6 +379,7 @@ function accountFromRow(row, fallbackDeviceId, fallbackToken) {
     userId,
     name: first(text(row, "nickname"), text(row, "username"), userId),
     vip: text(row, "is_vip", "isVip") === "y",
+    issuedAt: Date.now(),
   };
 }
 
@@ -387,11 +392,16 @@ function loginDevice(deviceId) {
   let row;
   try {
     row = dataMap(call(client, "/login/device", null));
+    lastLoginError = "";
   } catch (error) {
+    lastLoginError = error.message;
     return null;
   }
   const state = accountFromRow(row, deviceId, "");
-  if (state === null) return null;
+  if (state === null) {
+    lastLoginError = "登录返回的信息不完整";
+    return null;
+  }
   saveAccount(state);
   return state;
 }
@@ -415,6 +425,7 @@ function adoptToken(deviceId, token) {
     userId: text(row, "id", "user_id"),
     name: first(text(row, "nickname"), text(row, "username"), text(row, "id", "user_id")),
     vip: text(row, "is_vip", "isVip") === "y",
+    issuedAt: Date.now(),
   };
   if (state.deviceId === "") return null;
   saveAccount(state);
@@ -620,10 +631,28 @@ module.exports = {
       const id = trim(parts.slice(1).join(":"));
       const sequence = integer(episodeString(chapter, task.index), 0);
       if (sequence < 1) throw new Error("黄豆集数无效");
-      const client = newClient();
-      const row = dataMap(call(client, "/drama/play", { id, seq: String(sequence) }));
+      let client = newClient();
+      let row = dataMap(call(client, "/drama/play", { id, seq: String(sequence) }));
       let address = text(row, "m3u8", "url", "play_url", "playUrl");
-      if (previewOnly(row, address, client.site)) throw new Error("黄豆仅提供试看，未取得该集正片；不会把试看内容当作完整分集");
+      // 令牌过期时站点不报错，而是静默按游客返回试看（没有 2002 这类显式错误码），
+      // 所以只能在拿到试看时自救：本机存着设备 ID 就重登一次，再重试一次。
+      if (previewOnly(row, address, client.site)) {
+        const state = accountState();
+        // issuedAt 是上次登录的时间。刚登录过还拿到试看，说明不是令牌问题而是账号权益变了，
+        // 这时再打登录只会撞限流，所以冷却期内不再重试。
+        const mayRelogin = state !== null && (!state.issuedAt || Date.now() - state.issuedAt > reloginCooldownMs);
+        if (mayRelogin && loginDevice(state.deviceId) !== null) {
+          client = newClient();
+          row = dataMap(call(client, "/drama/play", { id, seq: String(sequence) }));
+          address = text(row, "m3u8", "url", "play_url", "playUrl");
+        }
+        if (previewOnly(row, address, client.site)) {
+          if (state !== null && lastLoginError !== "") {
+            throw new Error("黄豆登录状态已失效，自动重登未成功（" + lastLoginError + "）；稍后重试，或在站源管理里重新登录");
+          }
+          throw new Error("黄豆仅提供试看，未取得该集正片；不会把试看内容当作完整分集");
+        }
+      }
       if (address === "") {
         address = client.site + "/api/drama/hls/" + encodeURIComponent(id).replace(/%2B/gi, "+").replace(/%3A/gi, ":").replace(/%40/gi, "@") + "/" + sequence + "/play.m3u8?line=free";
         let playlist = "";
