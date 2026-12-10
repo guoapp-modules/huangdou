@@ -249,10 +249,55 @@ function decodeResponse(blob, key) {
   try { return decodeJson(host.utf8Decode(plain)); } catch (error) { throw new Error("黄豆响应格式异常"); }
 }
 
-function newClient() {
+// ---------------- 站源账号（设备登录） ----------------
+//
+// 黄豆的会员身份绑在 deviceId 上：用 /login/device 换签发令牌，再拼成
+// 「{token}_{user_id}」放进请求体的 token 字段。令牌会过期，过期后用同一个
+// deviceId 重登即可，所以真正需要长期保存的是 deviceId，令牌可以随时刷新。
+
+const accountStateKey = "account";
+// 登录接口有频率限制（101001 请求过于频繁），自动重登必须带冷却，
+// 否则令牌真失效时每次点播都会打一次登录，很快把账号打进限流。
+const reloginCooldownMs = 60000;
+let lastLoginError = "";
+
+function accountState() {
+  try {
+    const raw = host.loadState(accountStateKey);
+    if (!raw) return null;
+    const value = JSON.parse(raw);
+    if (!record(value)) return null;
+    if (trim(value.deviceId) === "" || trim(value.token) === "") return null;
+    return value;
+  } catch (error) {
+    return null;
+  }
+}
+
+function saveAccount(value) {
+  try {
+    host.saveState(accountStateKey, value === null ? "" : JSON.stringify(value));
+  } catch (error) {}
+}
+
+function accountToken() {
+  const state = accountState();
+  return state === null ? "" : trim(state.token);
+}
+
+function clientFor(deviceId) {
   const id = host.hexEncode(host.randomBytes(16));
   const preferred = host.cacheGet("preferred-site") || host.preferredSite();
-  return { site: knownHost(preferred) ? preferred : baseUrl, sessionId: id, deviceId: id };
+  return {
+    site: knownHost(preferred) ? preferred : baseUrl,
+    sessionId: id,
+    deviceId: trim(deviceId) || id,
+  };
+}
+
+function newClient() {
+  const state = accountState();
+  return clientFor(state === null ? "" : state.deviceId);
 }
 
 function apiError(code, message) {
@@ -261,11 +306,13 @@ function apiError(code, message) {
   return error;
 }
 
-function callOnce(client, path, data, timeoutMs) {
+function callOnce(client, path, data, timeoutMs, allowRelogin) {
   const raw = host.hexEncode(host.randomBytes(16));
   const requestId = [raw.slice(0, 8), raw.slice(8, 12), raw.slice(12, 16), raw.slice(16, 20), raw.slice(20)].join("-");
   const key = requestKey(requestId), iv = host.randomBytes(16);
-  const encoded = JSON.stringify({ data, deviceId: client.deviceId, token: "" }).replace(/[<>&\u2028\u2029]/g, (value) => "\\u" + value.charCodeAt(0).toString(16).padStart(4, "0"));
+  // 登录请求要强制匿名，其余请求带上已保存的账号令牌
+  const token = client.token === undefined ? accountToken() : client.token;
+  const encoded = JSON.stringify({ data, deviceId: client.deviceId, token }).replace(/[<>&\u2028\u2029]/g, (value) => "\\u" + value.charCodeAt(0).toString(16).padStart(4, "0"));
   const body = concat(iv, host.aesCbcEncrypt(key, iv, pad(host.gzip(host.utf8Encode(encoded)))));
   const address = client.site.replace(/\/+$/, "") + "/api" + path;
   const ticket = host.reserve({ url: address });
@@ -287,7 +334,17 @@ function callOnce(client, path, data, timeoutMs) {
   const decoded = decodeResponse(response.body, key);
   if (record(decoded)) {
     const status = text(decoded, "status");
-    if (status !== "" && status !== "y") throw apiError(text(decoded, "errorCode", "error_code", "code"), "黄豆接口拒绝请求: " + first(text(decoded, "msg", "message", "error"), status));
+    if (status !== "" && status !== "y") {
+      const code = text(decoded, "errorCode", "error_code", "code");
+      // 令牌过期（2002）：用同一个 deviceId 重登后重试一次
+      if (allowRelogin !== false && code === "2002" && path !== "/login/device") {
+        const state = accountState();
+        if (state !== null && loginDevice(state.deviceId) !== null) {
+          return callOnce(client, path, data, timeoutMs, false);
+        }
+      }
+      throw apiError(code, "黄豆接口拒绝请求: " + first(text(decoded, "msg", "message", "error"), status));
+    }
   }
   host.cacheSet("preferred-site", client.site, 0);
   return decoded;
@@ -307,6 +364,99 @@ function call(client, path, data) {
     }
   }
   throw new Error("黄豆站点连接失败：已尝试 " + sites.length + " 个域名，最后错误：" + lastError.message);
+}
+
+// ---------------- 登录 ----------------
+
+function accountFromRow(row, fallbackDeviceId, fallbackToken) {
+  const userId = text(row, "user_id", "userId", "id");
+  const issued = text(row, "token");
+  const token = issued !== "" && userId !== "" ? issued + "_" + userId : trim(fallbackToken);
+  if (userId === "" || token === "") return null;
+  return {
+    deviceId: first(fallbackDeviceId, text(row, "device_id", "deviceId")),
+    token,
+    userId,
+    name: first(text(row, "nickname"), text(row, "username"), userId),
+    vip: text(row, "is_vip", "isVip") === "y",
+    issuedAt: Date.now(),
+  };
+}
+
+// 设备登录：deviceId -> 新令牌（令牌会过期，每次登录都会换一个）
+function loginDevice(deviceId) {
+  deviceId = trim(deviceId);
+  if (deviceId === "") return null;
+  const client = clientFor(deviceId);
+  client.token = "";
+  let row;
+  try {
+    row = dataMap(call(client, "/login/device", null));
+    lastLoginError = "";
+  } catch (error) {
+    lastLoginError = error.message;
+    return null;
+  }
+  const state = accountFromRow(row, deviceId, "");
+  if (state === null) {
+    lastLoginError = "登录返回的信息不完整";
+    return null;
+  }
+  saveAccount(state);
+  return state;
+}
+
+// 直接填令牌时先校验一次，确认能取到身份再保存
+function adoptToken(deviceId, token) {
+  token = trim(token);
+  if (token === "") return null;
+  const client = clientFor(deviceId);
+  client.token = token;
+  let row;
+  try {
+    row = dataMap(call(client, "/user/info", null));
+  } catch (error) {
+    return null;
+  }
+  if (text(row, "id", "user_id") === "" && text(row, "nickname", "username") === "") return null;
+  const state = {
+    deviceId: first(deviceId, text(row, "device_id", "deviceId")),
+    token,
+    userId: text(row, "id", "user_id"),
+    name: first(text(row, "nickname"), text(row, "username"), text(row, "id", "user_id")),
+    vip: text(row, "is_vip", "isVip") === "y",
+    issuedAt: Date.now(),
+  };
+  if (state.deviceId === "") return null;
+  saveAccount(state);
+  return state;
+}
+
+function accountStatus() {
+  const state = accountState();
+  const fields = [
+    {
+      key: "deviceId",
+      label: "设备 ID",
+      required: false,
+      hint: "黄豆 App 里的 deviceId，形如 aid.0123456789abcdef；用它换取会员身份，长期有效",
+    },
+    {
+      key: "token",
+      label: "令牌（可选）",
+      type: "password",
+      required: false,
+      hint: "已有令牌可直接填，形如 U_xxxxxxxx_12345678；留空则用上面的设备 ID 自动登录",
+    },
+  ];
+  if (state === null) return { loggedIn: false, guest: false, fields };
+  return {
+    loggedIn: true,
+    guest: false,
+    name: state.name,
+    hint: (state.vip ? "VIP" : "普通会员") + " · ID " + state.userId,
+    fields,
+  };
 }
 
 function detailRow(id) {
@@ -405,6 +555,32 @@ function finishMedia(media) {
 }
 
 module.exports = {
+  account(command, payload) {
+    const args = record(payload) ? payload : {};
+    if (command === "logout") {
+      saveAccount(null);
+      return accountStatus();
+    }
+    if (command === "login") {
+      let deviceId = first(args.deviceId, args.device);
+      let token = trim(args.token || "");
+      // 允许把完整令牌粘到「设备 ID」里
+      if (/^[UD]_[0-9a-f]{16,}_\d+$/i.test(deviceId)) {
+        token = deviceId;
+        deviceId = "";
+      }
+      if (token !== "") {
+        const adopted = adoptToken(deviceId, token);
+        if (adopted !== null) return accountStatus();
+        if (deviceId === "") throw new Error("令牌无效或已过期，请改填设备 ID 自动登录");
+      }
+      if (deviceId === "") throw new Error("请填写黄豆的设备 ID");
+      if (loginDevice(deviceId) === null) throw new Error("设备 ID 登录失败，请确认是否复制完整");
+      return accountStatus();
+    }
+    return accountStatus();
+  },
+
   validCategory() { return false; },
 
   categories() { return { items: null, incomplete: true }; },
@@ -455,10 +631,28 @@ module.exports = {
       const id = trim(parts.slice(1).join(":"));
       const sequence = integer(episodeString(chapter, task.index), 0);
       if (sequence < 1) throw new Error("黄豆集数无效");
-      const client = newClient();
-      const row = dataMap(call(client, "/drama/play", { id, seq: String(sequence) }));
+      let client = newClient();
+      let row = dataMap(call(client, "/drama/play", { id, seq: String(sequence) }));
       let address = text(row, "m3u8", "url", "play_url", "playUrl");
-      if (previewOnly(row, address, client.site)) throw new Error("黄豆仅提供试看，未取得该集正片；不会把试看内容当作完整分集");
+      // 令牌过期时站点不报错，而是静默按游客返回试看（没有 2002 这类显式错误码），
+      // 所以只能在拿到试看时自救：本机存着设备 ID 就重登一次，再重试一次。
+      if (previewOnly(row, address, client.site)) {
+        const state = accountState();
+        // issuedAt 是上次登录的时间。刚登录过还拿到试看，说明不是令牌问题而是账号权益变了，
+        // 这时再打登录只会撞限流，所以冷却期内不再重试。
+        const mayRelogin = state !== null && (!state.issuedAt || Date.now() - state.issuedAt > reloginCooldownMs);
+        if (mayRelogin && loginDevice(state.deviceId) !== null) {
+          client = newClient();
+          row = dataMap(call(client, "/drama/play", { id, seq: String(sequence) }));
+          address = text(row, "m3u8", "url", "play_url", "playUrl");
+        }
+        if (previewOnly(row, address, client.site)) {
+          if (state !== null && lastLoginError !== "") {
+            throw new Error("黄豆登录状态已失效，自动重登未成功（" + lastLoginError + "）；稍后重试，或在站源管理里重新登录");
+          }
+          throw new Error("黄豆仅提供试看，未取得该集正片；不会把试看内容当作完整分集");
+        }
+      }
       if (address === "") {
         address = client.site + "/api/drama/hls/" + encodeURIComponent(id).replace(/%2B/gi, "+").replace(/%3A/gi, ":").replace(/%40/gi, "@") + "/" + sequence + "/play.m3u8?line=free";
         let playlist = "";
