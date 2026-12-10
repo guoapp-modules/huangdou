@@ -256,10 +256,16 @@ function decodeResponse(blob, key) {
 // deviceId 重登即可，所以真正需要长期保存的是 deviceId，令牌可以随时刷新。
 
 const accountStateKey = "account";
+const reloginCooldownKey = "relogin-cooldown";
 // 登录接口有频率限制（101001 请求过于频繁），自动重登必须带冷却，
 // 否则令牌真失效时每次点播都会打一次登录，很快把账号打进限流。
 const reloginCooldownMs = 60000;
-let lastLoginError = "";
+
+function loginError(message) {
+  const error = new Error(message);
+  error.loginRequired = true;
+  return error;
+}
 
 function accountState() {
   try {
@@ -267,7 +273,7 @@ function accountState() {
     if (!raw) return null;
     const value = JSON.parse(raw);
     if (!record(value)) return null;
-    if (trim(value.deviceId) === "" || trim(value.token) === "") return null;
+    if (trim(value.token) === "") return null;
     return value;
   } catch (error) {
     return null;
@@ -275,9 +281,7 @@ function accountState() {
 }
 
 function saveAccount(value) {
-  try {
-    host.saveState(accountStateKey, value === null ? "" : JSON.stringify(value));
-  } catch (error) {}
+  host.saveState(accountStateKey, value === null ? "" : JSON.stringify(value));
 }
 
 function accountToken() {
@@ -311,7 +315,9 @@ function callOnce(client, path, data, timeoutMs, allowRelogin) {
   const requestId = [raw.slice(0, 8), raw.slice(8, 12), raw.slice(12, 16), raw.slice(16, 20), raw.slice(20)].join("-");
   const key = requestKey(requestId), iv = host.randomBytes(16);
   // 登录请求要强制匿名，其余请求带上已保存的账号令牌
-  const token = client.token === undefined ? accountToken() : client.token;
+  const usingAccount = client.token === undefined;
+  const token = usingAccount ? accountToken() : client.token;
+  client.lastToken = token;
   const encoded = JSON.stringify({ data, deviceId: client.deviceId, token }).replace(/[<>&\u2028\u2029]/g, (value) => "\\u" + value.charCodeAt(0).toString(16).padStart(4, "0"));
   const body = concat(iv, host.aesCbcEncrypt(key, iv, pad(host.gzip(host.utf8Encode(encoded)))));
   const address = client.site.replace(/\/+$/, "") + "/api" + path;
@@ -336,10 +342,12 @@ function callOnce(client, path, data, timeoutMs, allowRelogin) {
     const status = text(decoded, "status");
     if (status !== "" && status !== "y") {
       const code = text(decoded, "errorCode", "error_code", "code");
-      // 令牌过期（2002）：用同一个 deviceId 重登后重试一次
-      if (allowRelogin !== false && code === "2002" && path !== "/login/device") {
-        const state = accountState();
-        if (state !== null && loginDevice(state.deviceId) !== null) {
+      // 令牌过期（2002）：仅对使用已保存账号的请求重登后重试一次
+      if (allowRelogin !== false && usingAccount && code === "2002" && path !== "/login/device") {
+        const relogin = reloginAccount(token);
+        if (relogin.refreshed) {
+          const nextState = accountState();
+          if (nextState !== null && trim(nextState.deviceId) !== "") client.deviceId = trim(nextState.deviceId);
           return callOnce(client, path, data, timeoutMs, false);
         }
       }
@@ -386,50 +394,67 @@ function accountFromRow(row, fallbackDeviceId, fallbackToken) {
 // 设备登录：deviceId -> 新令牌（令牌会过期，每次登录都会换一个）
 function loginDevice(deviceId) {
   deviceId = trim(deviceId);
-  if (deviceId === "") return null;
+  if (deviceId === "") return { state: null, error: "" };
   const client = clientFor(deviceId);
   client.token = "";
   let row;
   try {
     row = dataMap(call(client, "/login/device", null));
-    lastLoginError = "";
   } catch (error) {
-    lastLoginError = error.message;
-    return null;
+    return { state: null, error: error.message };
   }
   const state = accountFromRow(row, deviceId, "");
-  if (state === null) {
-    lastLoginError = "登录返回的信息不完整";
-    return null;
-  }
-  saveAccount(state);
-  return state;
+  if (state === null) return { state: null, error: "登录返回的信息不完整" };
+  return { state, error: "" };
+}
+
+// 自动重登：互斥防并发撞限流；无论成功还是失败都会触发冷却，避免反复请求登录接口
+function reloginAccount(failedToken) {
+  return host.exclusive(() => {
+    const state = accountState();
+    if (state === null || trim(state.deviceId) === "") return { refreshed: false, error: "" };
+    if (failedToken !== "" && trim(state.token) !== failedToken) return { refreshed: true, error: "" };
+    if (host.cacheGet(reloginCooldownKey) !== null) return { refreshed: false, error: "" };
+    if (state.issuedAt && Date.now() - state.issuedAt <= reloginCooldownMs) return { refreshed: false, error: "" };
+    host.cacheSet(reloginCooldownKey, "1", reloginCooldownMs);
+    const result = loginDevice(state.deviceId);
+    if (result.state === null) return { refreshed: false, error: result.error };
+    try {
+      saveAccount(result.state);
+    } catch (error) {
+      return { refreshed: false, error: error.message };
+    }
+    return { refreshed: true, error: "" };
+  });
 }
 
 // 直接填令牌时先校验一次，确认能取到身份再保存
 function adoptToken(deviceId, token) {
+  deviceId = trim(deviceId);
   token = trim(token);
-  if (token === "") return null;
+  if (token === "") return { state: null, error: "" };
   const client = clientFor(deviceId);
   client.token = token;
   let row;
   try {
     row = dataMap(call(client, "/user/info", null));
   } catch (error) {
-    return null;
+    return { state: null, error: error.message };
   }
-  if (text(row, "id", "user_id") === "" && text(row, "nickname", "username") === "") return null;
-  const state = {
-    deviceId: first(deviceId, text(row, "device_id", "deviceId")),
-    token,
-    userId: text(row, "id", "user_id"),
-    name: first(text(row, "nickname"), text(row, "username"), text(row, "id", "user_id")),
-    vip: text(row, "is_vip", "isVip") === "y",
-    issuedAt: Date.now(),
+  const userId = text(row, "id", "user_id", "userId");
+  const name = first(text(row, "nickname"), text(row, "username"), userId);
+  if (userId === "" && name === "") return { state: null, error: "用户信息不完整" };
+  return {
+    state: {
+      deviceId: first(deviceId, text(row, "device_id", "deviceId")),
+      token,
+      userId,
+      name,
+      vip: text(row, "is_vip", "isVip") === "y",
+      issuedAt: Date.now(),
+    },
+    error: "",
   };
-  if (state.deviceId === "") return null;
-  saveAccount(state);
-  return state;
 }
 
 function accountStatus() {
@@ -450,22 +475,23 @@ function accountStatus() {
     },
   ];
   if (state === null) return { loggedIn: false, guest: false, fields };
+  const role = state.vip ? "VIP" : "普通会员";
   return {
     loggedIn: true,
     guest: false,
     name: state.name,
-    hint: (state.vip ? "VIP" : "普通会员") + " · ID " + state.userId,
+    hint: state.userId ? role + " · ID " + state.userId : role,
     fields,
   };
 }
 
 function detailRow(id) {
   if (!sourceIdPattern.test(id)) throw new Error("无效的黄豆剧集 ID");
-  return host.exclusive(() => {
-    const cached = host.cacheGet("detail:" + id);
-    if (cached !== null) return decodeJson(cached);
-    const row = dataMap(call(newClient(), "/drama/detail", { id }));
-    if (text(row, "id", "drama_id").replace(/^rp_/, "") !== id) throw new Error("黄豆详情返回了其他剧集");
+  const cached = host.cacheGet("detail:" + id);
+  if (cached !== null) return decodeJson(cached);
+  const row = dataMap(call(newClient(), "/drama/detail", { id }));
+  if (text(row, "id", "drama_id").replace(/^rp_/, "") !== id) throw new Error("黄豆详情返回了其他剧集");
+  host.exclusive(() => {
     let keys = JSON.parse(host.cacheGet("detail-keys") || "[]");
     if (keys.length >= 128) {
       for (const key of keys) host.cacheSet("detail:" + key, null, 0);
@@ -474,8 +500,8 @@ function detailRow(id) {
     host.cacheSet("detail:" + id, JSON.stringify(row), 300000);
     if (!keys.includes(id)) keys.push(id);
     host.cacheSet("detail-keys", JSON.stringify(keys), 0);
-    return row;
   });
+  return row;
 }
 
 function chaptersOf(row, id) {
@@ -558,7 +584,10 @@ module.exports = {
   account(command, payload) {
     const args = record(payload) ? payload : {};
     if (command === "logout") {
-      saveAccount(null);
+      host.exclusive(() => {
+        saveAccount(null);
+        host.cacheSet(reloginCooldownKey, null, 0);
+      });
       return accountStatus();
     }
     if (command === "login") {
@@ -571,14 +600,32 @@ module.exports = {
       }
       if (token !== "") {
         const adopted = adoptToken(deviceId, token);
-        if (adopted !== null) return accountStatus();
-        if (deviceId === "") throw new Error("令牌无效或已过期，请改填设备 ID 自动登录");
+        if (adopted.state !== null) {
+          host.exclusive(() => {
+            saveAccount(adopted.state);
+            host.cacheSet(reloginCooldownKey, null, 0);
+          });
+          return accountStatus();
+        }
+        if (deviceId === "") {
+          const detail = adopted.error ? "（" + adopted.error + "）" : "";
+          throw new Error("令牌无效或已过期" + detail + "，请改填设备 ID 自动登录");
+        }
       }
       if (deviceId === "") throw new Error("请填写黄豆的设备 ID");
-      if (loginDevice(deviceId) === null) throw new Error("设备 ID 登录失败，请确认是否复制完整");
+      const logged = loginDevice(deviceId);
+      if (logged.state === null) {
+        const detail = logged.error ? "：" + logged.error : "，请确认是否复制完整";
+        throw new Error("设备 ID 登录失败" + detail);
+      }
+      host.exclusive(() => {
+        saveAccount(logged.state);
+        host.cacheSet(reloginCooldownKey, null, 0);
+      });
       return accountStatus();
     }
-    return accountStatus();
+    if (command === "" || command === "status") return accountStatus();
+    throw new Error("不支持的账号操作");
   },
 
   validCategory() { return false; },
@@ -637,20 +684,20 @@ module.exports = {
       // 令牌过期时站点不报错，而是静默按游客返回试看（没有 2002 这类显式错误码），
       // 所以只能在拿到试看时自救：本机存着设备 ID 就重登一次，再重试一次。
       if (previewOnly(row, address, client.site)) {
-        const state = accountState();
-        // issuedAt 是上次登录的时间。刚登录过还拿到试看，说明不是令牌问题而是账号权益变了，
-        // 这时再打登录只会撞限流，所以冷却期内不再重试。
-        const mayRelogin = state !== null && (!state.issuedAt || Date.now() - state.issuedAt > reloginCooldownMs);
-        if (mayRelogin && loginDevice(state.deviceId) !== null) {
+        const relogin = reloginAccount(client.lastToken || "");
+        if (relogin.refreshed) {
           client = newClient();
           row = dataMap(call(client, "/drama/play", { id, seq: String(sequence) }));
           address = text(row, "m3u8", "url", "play_url", "playUrl");
         }
         if (previewOnly(row, address, client.site)) {
-          if (state !== null && lastLoginError !== "") {
-            throw new Error("黄豆登录状态已失效，自动重登未成功（" + lastLoginError + "）；稍后重试，或在站源管理里重新登录");
+          const current = accountState();
+          if (current !== null && relogin.error !== "") {
+            throw new Error("黄豆登录状态已失效，自动重登未成功（" + relogin.error + "）；稍后重试，或在站源管理里重新登录");
           }
-          throw new Error("黄豆仅提供试看，未取得该集正片；不会把试看内容当作完整分集");
+          const message = "黄豆仅提供试看，未取得该集正片；不会把试看内容当作完整分集";
+          if (current === null || !current.vip || trim(current.deviceId) === "") throw loginError(message);
+          throw new Error(message);
         }
       }
       if (address === "") {
