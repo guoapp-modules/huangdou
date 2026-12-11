@@ -751,6 +751,14 @@ module.exports = {
     return (host.cacheGet("preferred-site") || host.preferredSite() || baseUrl) + "/home";
   },
 
+  coverDecrypt() {
+    return {
+      type: "aes-ecb",
+      key: "35323532303266393134396530363164",
+      padding: "none",
+    };
+  },
+
   needsExtraMetadata(drama) { return !drama.heat || drama.vip === null || drama.vip === undefined; },
 
   extraMetadata(drama, id) {
