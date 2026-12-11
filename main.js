@@ -5,6 +5,7 @@ const sourceIdPattern = /^[a-zA-Z0-9_-]{1,100}$/;
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36";
 
 function trim(value) {
+  if (value === null || value === undefined) return "";
   return String(value).replace(/^[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g, "");
 }
 
@@ -474,11 +475,11 @@ function accountStatus() {
       hint: "已有令牌可直接填，形如 U_xxxxxxxx_12345678；留空则用上面的设备 ID 自动登录",
     },
   ];
-  if (state === null) return { loggedIn: false, guest: false, fields };
+  if (state === null) return { loggedIn: false, guest: true, fields };
   const role = state.vip ? "VIP" : "普通会员";
   return {
     loggedIn: true,
-    guest: false,
+    guest: true,
     name: state.name,
     hint: state.userId ? role + " · ID " + state.userId : role,
     fields,
@@ -590,8 +591,22 @@ module.exports = {
       });
       return accountStatus();
     }
+    if (command === "register") {
+      const deviceId = first(args.deviceId, args.device, args.identifier);
+      if (deviceId === "") throw new Error("请填写黄豆的设备 ID");
+      const logged = loginDevice(deviceId);
+      if (logged.state === null) {
+        const detail = logged.error ? "：" + logged.error : "，请确认是否复制完整";
+        throw new Error("设备 ID 登录失败" + detail);
+      }
+      host.exclusive(() => {
+        saveAccount(logged.state);
+        host.cacheSet(reloginCooldownKey, null, 0);
+      });
+      return accountStatus();
+    }
     if (command === "login") {
-      let deviceId = first(args.deviceId, args.device);
+      let deviceId = first(args.deviceId, args.device, args.identifier);
       let token = trim(args.token || "");
       // 允许把完整令牌粘到「设备 ID」里
       if (/^[UD]_[0-9a-f]{16,}_\d+$/i.test(deviceId)) {
